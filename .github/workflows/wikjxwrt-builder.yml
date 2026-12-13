@@ -55,8 +55,9 @@ jobs:
 
     - name: Load custom feeds
       run: |
-        curl -sSL https://raw.githubusercontent.com/wixxm/wikjxwrt/main/wikjxwrt.sh -o wikjxwrt.sh
-        chmod +x wikjxwrt.sh
+        # 使用本次 checkout 的脚本，而不是再从 main 分支下载一份
+        # 这样 PR / 分支上的脚本改动才会真正被 CI 验证
+        chmod +x ./wikjxwrt.sh
         ./wikjxwrt.sh
 
     - name: Unset CI environment variables for Rust host
