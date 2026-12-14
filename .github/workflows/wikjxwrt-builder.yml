@@ -27,7 +27,7 @@ jobs:
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@v4
 
     - name: Initialization environment
       env:
@@ -36,9 +36,7 @@ jobs:
         sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
         sudo docker image prune --all --force
         sudo -E apt-get -qq update
-        curl -sSL https://raw.githubusercontent.com/wixxm/wikjxwrt-auto/main/hj.sh -o hj.sh
-        sudo chmod +x hj.sh
-        sudo bash hj.sh
+        xargs -a scripts/ci-deps.txt sudo -E apt-get -qq install -y --no-install-recommends
         sudo -E apt-get -qq autoremove --purge
         sudo -E apt-get -qq clean
         sudo timedatectl set-timezone "$TZ"
@@ -65,14 +63,6 @@ jobs:
         chmod +x ./wikjxwrt.sh
         ./wikjxwrt.sh
 
-    - name: Unset CI environment variables for Rust host
-      run: |
-        unset CI
-        unset GITHUB_ACTIONS
-        unset GITHUB_RUN_ID
-        unset GITHUB_WORKFLOW
-        unset GITHUB_REPOSITORY
-        unset RUNNER_OS
     - name: Enable ccache
       run: |
         cd openwrt
@@ -126,7 +116,7 @@ jobs:
       run: df -hT
 
     - name: Upload bin directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v4
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -143,7 +133,7 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v4
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -168,7 +158,7 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to release
-      uses: softprops/action-gh-release@master
+      uses: softprops/action-gh-release@v2
       if: steps.tag.outputs.status == 'success' && !cancelled()
       env:
         GITHUB_TOKEN: ${{ secrets.GH_PAT }}
@@ -178,7 +168,7 @@ jobs:
         files: ${{ env.FIRMWARE }}/*
 
     - name: Delete workflow runs
-      uses: Mattraks/delete-workflow-runs@main
+      uses: Mattraks/delete-workflow-runs@v2
       with:
         retain_days: 5
         keep_minimum_runs: 10
@@ -186,7 +176,7 @@ jobs:
        GITHUB_TOKEN: ${{ secrets.GH_PAT }}
 
     - name: Remove old Releases
-      uses: dev-drprasad/delete-older-releases@master
+      uses: dev-drprasad/delete-older-releases@v0.3.4
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       with:
         keep_latest: 10
@@ -226,10 +216,25 @@ jobs:
               return;
             }
 
-            const crypto = require('crypto');
-            const response = await fetch(asset.browser_download_url);
-            const buffer = await response.arrayBuffer();
-            const sha256 = crypto.createHash('sha256').update(Buffer.from(buffer)).digest('hex');
+            // GitHub 会给 release asset 记录 sha256 摘要（"sha256:..."），
+            // 直接使用，避免把几百 MB 的镜像整个读进内存
+            let sha256 = '';
+            if (typeof asset.digest === 'string' && asset.digest.startsWith('sha256:')) {
+              sha256 = asset.digest.slice('sha256:'.length);
+            } else {
+              // 回退：老接口没有 digest 字段时，流式下载计算
+              const crypto = require('crypto');
+              const hash = crypto.createHash('sha256');
+              const response = await fetch(asset.browser_download_url);
+              if (!response.ok) {
+                core.setFailed(`Failed to download firmware: HTTP ${response.status}`);
+                return;
+              }
+              for await (const chunk of response.body) {
+                hash.update(chunk);
+              }
+              sha256 = hash.digest('hex');
+            }
 
             const workflowRun = await github.rest.actions.getWorkflowRun({
              owner: context.repo.owner,
