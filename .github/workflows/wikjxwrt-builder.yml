@@ -4,6 +4,10 @@ on:
   repository_dispatch:
   workflow_dispatch:
 
+concurrency:
+  group: firmware-build
+  cancel-in-progress: false
+
 env:
   REPO_URL: https://github.com/wixxm/OpenWrt-25.12
   REPO_BRANCH: main
@@ -19,6 +23,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 340
 
     steps:
     - name: Checkout
@@ -68,14 +73,27 @@ jobs:
         unset GITHUB_WORKFLOW
         unset GITHUB_REPOSITORY
         unset RUNNER_OS
+    - name: Enable ccache
+      run: |
+        cd openwrt
+        grep -q '^CONFIG_CCACHE=y' .config || echo 'CONFIG_CCACHE=y' >> .config
+        make defconfig
+
+    - name: Cache downloads
+      uses: actions/cache@v4
+      with:
+        path: openwrt/dl
+        key: dl-25.12-x86_64-v2
+        restore-keys: |
+          dl-25.12-
+
     - name: Cache build cache
       uses: actions/cache@v4
       with:
         path: |
           openwrt/.ccache
           openwrt/tmp/go-build
-          openwrt/dl
-        key: ccache-25.12-${{ hashFiles('openwrt/.config') }}
+        key: ccache-25.12-${{ github.run_id }}
         restore-keys: |
           ccache-25.12-
 
@@ -83,7 +101,8 @@ jobs:
       id: compile
       env:
         CCACHE_COMPILERCHECK: content
-        CCACHE_MAXSIZE: 4G
+        CCACHE_MAXSIZE: 3G
+        CCACHE_SLOPPINESS: time_macros,include_file_ctime,include_file_mtime
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
@@ -94,8 +113,10 @@ jobs:
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
     - name: Show ccache stats
       run: |
-        if [ -x openwrt/staging_dir/host/bin/ccache ]; then
-          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" openwrt/staging_dir/host/bin/ccache -s
+        CCACHE_BIN=openwrt/staging_dir/host/bin/ccache
+        [ -x "$CCACHE_BIN" ] || CCACHE_BIN=$(command -v ccache || true)
+        if [ -n "$CCACHE_BIN" ] && [ -x "$CCACHE_BIN" ]; then
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" "$CCACHE_BIN" -s
         else
           echo "ccache binary not found"
         fi
