@@ -141,6 +141,10 @@ echo -e "$ICON_SUCCESS coremark 替换完成。"
 section "配置 sysinfo.sh"
 info "下载并配置 sysinfo.sh..."
 git clone "$WIKJXWRT_SSH_REPO" temp_ssh_repo || error "克隆 $WIKJXWRT_SSH_REPO 仓库失败！"
+if [[ -n ${RUNNER_TEMP:-} ]]; then
+    rev=$(git -C temp_ssh_repo rev-parse HEAD) || error "无法读取 ssh 版本"
+    echo "ssh=$rev" > "$RUNNER_TEMP/wikjxwrt-inputs.txt" || error "无法保存版本信息"
+fi
 mkdir -p "$(dirname $SYSINFO_TARGET)"
 mv temp_ssh_repo/sysinfo.sh "$SYSINFO_TARGET" || error "移动 sysinfo.sh 失败！"
 rm -rf temp_ssh_repo
@@ -187,6 +191,10 @@ echo -e "$ICON_SUCCESS 注释自定义 feeds 完成。"
 section "配置 .config 文件"
 info "下载并配置 .config..."
 git clone "$WIKJXWRTR_CONFIG_REPO" temp_config_repo || error "克隆配置仓库失败！"
+if [[ -n ${RUNNER_TEMP:-} ]]; then
+    rev=$(git -C temp_config_repo rev-parse HEAD) || error "无法读取 config 版本"
+    echo "config=$rev" >> "$RUNNER_TEMP/wikjxwrt-inputs.txt" || error "无法保存版本信息"
+fi
 mv temp_config_repo/6.12/.config ./ || error "移动 .config 文件失败！"
 rm -rf temp_config_repo
 make defconfig || error "同步配置文件失败！"

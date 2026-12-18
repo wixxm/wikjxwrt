@@ -19,11 +19,15 @@ env:
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
+  OTA_IMAGE: wikjxwrt-x86-64-generic-ext4-combined-efi.img.gz
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 340
+    outputs:
+      release_tag: ${{ steps.publish.outputs.release_tag }}
+      ota_sha256: ${{ steps.organize.outputs.ota_sha256 }}
 
     steps:
     - name: Checkout
@@ -122,26 +126,22 @@ jobs:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: openwrt/bin
 
-    - name: Organize files
+    - name: Validate and stage firmware
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
-      run: |
-        cd openwrt/bin/targets/*/*
-        rm -rf packages
-        find . ! -name '*.bin' ! -name '*.img.gz' ! -name '*wikjxwrt'  -type f -delete
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
+      if: success() && (env.UPLOAD_FIRMWARE == 'true' || env.UPLOAD_RELEASE == 'true')
+      run: bash scripts/stage-firmware.sh
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@v4
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+      if: success() && steps.organize.outcome == 'success' && env.UPLOAD_FIRMWARE == 'true'
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
+        if-no-files-found: error
 
     - name: Generate release tag
       id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success() && steps.organize.outcome == 'success' && env.UPLOAD_RELEASE == 'true'
       run: |
         # 生成带有随机前缀的标签（🌈wikjxwrt-YYYYMMDD-HHMMSS）
         DATE_TAG=$(date +"%Y%m%d-%H%M%S")
@@ -155,17 +155,18 @@ jobs:
         echo "📅 编译日期: $(date +"%Y-%m-%dT%H:%M:%S")" >> release.txt
         echo "📦 源码版本: openwrt-25.12" >> release.txt
         echo "🔗 固件仅包含 squashfs & ext4 格式" >> release.txt
-        echo "status=success" >> $GITHUB_OUTPUT
 
-    - name: Upload firmware to release
-      uses: softprops/action-gh-release@v2
-      if: steps.tag.outputs.status == 'success' && !cancelled()
+    - name: Publish verified firmware
+      id: publish
+      if: success() && steps.tag.outcome == 'success'
       env:
-        GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-      with:
-        tag_name: ${{ steps.tag.outputs.release_tag }}
-        body_path: release.txt
-        files: ${{ env.FIRMWARE }}/*
+        GH_TOKEN: ${{ secrets.GH_PAT }}
+        TAG: ${{ steps.tag.outputs.release_tag }}
+      run: |
+        # Upload to a draft first. Failed uploads must not become Latest.
+        gh release create "$TAG" "$FIRMWARE"/* --draft --target "$GITHUB_SHA" --title "$TAG" --notes-file release.txt
+        gh release edit "$TAG" --draft=false --latest
+        echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
     - name: Delete workflow runs
       uses: Mattraks/delete-workflow-runs@v2
@@ -177,7 +178,7 @@ jobs:
 
     - name: Remove old Releases
       uses: dev-drprasad/delete-older-releases@v0.3.4
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success() && steps.publish.outcome == 'success'
       with:
         keep_latest: 10
         delete_tags: true
@@ -188,9 +189,11 @@ jobs:
   generate-ota-json:
     name: Generate OTA JSON
     needs: build
+    if: success() && needs.build.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
 
     steps:
       - name: Checkout main branch
@@ -198,43 +201,33 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Get latest release info
-        id: get_release
+      - name: Verify this release and generate OTA metadata
         uses: actions/github-script@v7
+        env:
+          TAG: ${{ needs.build.outputs.release_tag }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.ota_sha256 }}
         with:
           script: |
-            const latest = await github.rest.repos.getLatestRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+            const { TAG, OTA_IMAGE, EXPECTED_SHA256 } = process.env;
+            const { data: release } = await github.rest.repos.getReleaseByTag({
+              ...context.repo, tag: TAG,
             });
-
-            const asset = latest.data.assets.find(a =>
-              a.name === 'wikjxwrt-x86-64-generic-ext4-combined-efi.img.gz');
-
-            if (!asset) {
-              core.setFailed("Target firmware not found in the latest release.");
-              return;
+            const asset = release.assets.find(a => a.name === OTA_IMAGE);
+            if (release.draft || release.prerelease || !asset || asset.state !== 'uploaded' || !asset.size) {
+              throw new Error(`Invalid OTA asset for ${TAG}`);
             }
-
-            // GitHub 会给 release asset 记录 sha256 摘要（"sha256:..."），
-            // 直接使用，避免把几百 MB 的镜像整个读进内存
-            let sha256 = '';
-            if (typeof asset.digest === 'string' && asset.digest.startsWith('sha256:')) {
-              sha256 = asset.digest.slice('sha256:'.length);
+            let sha256;
+            if (asset.digest) {
+              if (!/^sha256:[a-f0-9]{64}$/.test(asset.digest)) throw new Error('Invalid asset digest');
+              sha256 = asset.digest.slice(7);
             } else {
-              // 回退：老接口没有 digest 字段时，流式下载计算
-              const crypto = require('crypto');
-              const hash = crypto.createHash('sha256');
+              const hash = require('crypto').createHash('sha256');
               const response = await fetch(asset.browser_download_url);
-              if (!response.ok) {
-                core.setFailed(`Failed to download firmware: HTTP ${response.status}`);
-                return;
-              }
-              for await (const chunk of response.body) {
-                hash.update(chunk);
-              }
+              if (!response.ok) throw new Error(`Firmware download failed: ${response.status}`);
+              for await (const chunk of response.body) hash.update(chunk);
               sha256 = hash.digest('hex');
             }
+            if (sha256 !== EXPECTED_SHA256) throw new Error('OTA checksum mismatch');
 
             const workflowRun = await github.rest.actions.getWorkflowRun({
              owner: context.repo.owner,
@@ -267,5 +260,6 @@ jobs:
           git config user.name "actions-user"
           git config user.email "actions@github.com"
           git add fw.json
-          git commit -m "Update fw.json @ $(date +'%Y-%m-%d %H:%M:%S')" || echo "No changes to commit"
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Update fw.json @ $(date +'%Y-%m-%d %H:%M:%S')"
           git push origin api
